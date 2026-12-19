@@ -92,6 +92,8 @@ A from-scratch node dials with `send_abci:true`; the peer streams, in order, on 
 
 Total bootstrap ≈ **5.8 GB** on mainnet in 2026-10 (abci_state ~1.29 GB + EVM KVs; it was ~4.5 GB in mid-2026 and keeps growing). **The abci_state→EVM-KVs→live boundaries are internal to the (closed) framing and are NOT detectable from the wire** — EVM-KVs chunks and live blocks are both type=1 with overlapping sizes. Consequence for a gateway: don't try to parse the boundary. Either (a) relay the `send_abci:true` connection transparently and let the node find the boundaries, or (b) capture the byte stream verbatim and replay it verbatim (§12).
 
+**2026-12-19 mainnet measurement.** At height `1263420000`, the type=1 state payload was **1,509,344,333 bytes** on the wire. The local `.rmp` at that height was **2,173,464,007 bytes**. The subsequent RocksDB checkpoint transfer is separate. The old 1,500,000,000-byte check rejected a valid state before the relay could begin. The gateway now reads the unsigned 32-bit wire length and prefetches at most 64 MB per candidate. It checks the remaining bytes against measured throughput and the node's remaining time. The 8 MB live-frame limit applies to live traffic only. The optional cache budget covers the whole capture, including checkpoint frames. Exceeding that budget disables the cache tap while the relay continues.
+
 ### 7a. What a bootstrap looks like in practice [confirmed 2026-11-15]
 
 Measured on a fresh mainnet node (Linode 16-core / 64 GB, Tokyo) bootstrapping through the gateway, with a capture on both sides:
@@ -144,6 +146,8 @@ A **closed range `[start_round, end_round]`** (NOT the `BlocksAndTxs{after_round
 - elements (§6) are concatenated with **no per-element length prefix** (self-delimiting bincode); the consumer walks them, deriving N from the count / range. Each element's round at `element_start + 0x5d`.
 
 The node logs `querying client blocks [X, Y]` → `got N client blocks first=X last=Y`.
+
+The gateway forwards type-1 batches as opaque bytes. Searching compressed batches for textual control errors costs several full scans and can misclassify LZ4 literals as errors. A local mainnet node on 2026-12-19 returned a type-1 batch for a committed range and a type-0, 13-byte structured error for a range above its tip.
 
 ### 8b. Other RPCs / errors
 - **height query**: `querying height` → `got heights [ip→height]` (the node asks peers their height before deciding what to fetch). Request `00 00 00 01 00 02`; answer [confirmed 2026-11-16] a 29-byte type-0 frame `00 00 00 18 00 02 01 fc <u32> fc <height u32> 71 fc <u32> 01 fc <round u32>` (u32s LE): the last value is the peer's current round, tracking its live stream within a few rounds. Answered to any IP, including ones that never streamed from the peer (unlike range queries, which are Peer-only).

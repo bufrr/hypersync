@@ -20,9 +20,6 @@ use super::*;
 
 const BOOTSTRAP_PREFETCH_BYTES: usize = 64_000_000;
 
-// Largest plausible single bootstrap frame (the abci_state is ~1.3GB in 2026-10).
-pub(super) const MAX_ABCI_STATE_FRAME: usize = 1_500_000_000;
-
 const BOOTSTRAP_PREFETCH_SECS: u64 = 4;
 
 // hl-node gives the whole abci_state frame ~60 s from its own connect (2026-11-15: a server
@@ -36,6 +33,7 @@ const NODE_ABCI_MARGIN: Duration = Duration::from_secs(5);
 
 // Ok, or the (measured, needed) bytes/s when a server sending `len` bytes, `done` of them in
 // `took`, can't finish by the node's deadline. `elapsed`: time since the node's greeting.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn fits_node_abci_deadline(
     len: usize,
     done: usize,
@@ -168,6 +166,7 @@ pub(super) async fn decline_detail(s: &mut TcpStream, typ: u8, len: usize) -> St
 // How long an upstream state server may take to send its abci_state header.
 pub(super) const STATE_HEADER_WAIT: Duration = Duration::from_secs(12);
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 async fn try_fast_bootstrap_peer(
     ip: String,
     greet: [u8; 8],
@@ -200,11 +199,8 @@ async fn try_fast_bootstrap_peer(
             decline_detail(&mut upc, hdr[4], len).await
         ));
     }
-    // same bound as fetch_bootstrap / the tap (abci_state is ~1.3GB): a bigger first frame is a
-    // broken or hostile peer, and relaying its length would hang the node's bootstrap on it
-    if len > MAX_ABCI_STATE_FRAME {
-        return Err(format!("implausible abci_state len={len}"));
-    }
+    // State grows with the chain. Bound per-candidate memory and check whether the
+    // advertised u32 length fits the node's remaining time at the measured rate.
     let prefetch_len = len.min(BOOTSTRAP_PREFETCH_BYTES);
     let mut payload_prefix = vec![0u8; prefetch_len];
     let prefetch_started = Instant::now();
@@ -1328,8 +1324,8 @@ mod tests {
         }
     }
 
-    // A peer that answers a bootstrap greeting with a 5MB abci_state frame header and payload.
-    async fn fake_state_peer() -> (String, tokio::task::JoinHandle<()>) {
+    // Send only the prefix the selector needs, even for a mainnet-sized state header.
+    async fn fake_state_peer(len: u32) -> (String, tokio::task::JoinHandle<()>) {
         let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let h = tokio::spawn(async move {
@@ -1342,11 +1338,12 @@ mod tests {
                     if s.read_exact(&mut greet).await.is_err() {
                         return;
                     }
-                    let len: u32 = 5_000_000;
                     let mut hdr = len.to_be_bytes().to_vec();
                     hdr.push(1);
                     let _ = s.write_all(&hdr).await;
-                    let _ = s.write_all(&vec![0u8; len as usize]).await;
+                    let prefix = (len as usize).min(BOOTSTRAP_PREFETCH_BYTES);
+                    let _ = tokio::io::copy(&mut tokio::io::repeat(0).take(prefix as u64), &mut s)
+                        .await;
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 });
             }
@@ -1354,12 +1351,32 @@ mod tests {
         (addr, h)
     }
 
+    #[tokio::test]
+    async fn state_selection_bounds_prefetch_instead_of_the_wire_length() {
+        // Mainnet 2026-12-19 exceeded the old 1.5 GB limit. Exercise the entire u32
+        // range without materializing either state in the test server or the selector.
+        for len in [1_509_344_333, u32::MAX] {
+            let (peer, task) = fake_state_peer(len).await;
+            let selected = try_fast_bootstrap_peer(
+                peer,
+                crate::protocol::GREET_TRUE,
+                Instant::now(),
+                STATE_HEADER_WAIT,
+            )
+            .await
+            .expect("fast state server");
+            task.abort();
+            assert_eq!(selected.abci_len, len as usize);
+            assert_eq!(selected.payload_prefix.len(), BOOTSTRAP_PREFETCH_BYTES);
+        }
+    }
+
     // QuickNode first, but bounded: a priority peer that accepts and never answers holds the pool
     // back only for the head start, not for the whole bootstrap window.
     #[tokio::test]
     async fn a_hung_priority_peer_holds_the_bootstrap_pool_back_only_briefly() {
         let (silent, h1) = fake_live_peer(FakePeer::Silent).await;
-        let (state, h2) = fake_state_peer().await;
+        let (state, h2) = fake_state_peer(5_000_000).await;
         let tier = exclusive_tier(&[&silent], 0);
         let t0 = Instant::now();
         let sel = select_fast_bootstrap_peer(

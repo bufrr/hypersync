@@ -155,23 +155,23 @@ async fn feed_state(
         };
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let typ = hdr[4];
-        // only legitimately-large frame is the ~950MB abci_state; never trust a bigger length
-        if len > 1_500_000_000 {
-            return Err(std::io::Error::other("oversized frame"));
-        }
-        let mut payload = vec![0u8; len];
-        match timeout(Duration::from_secs(300), s.read_exact(&mut payload)).await {
-            Ok(res) => res?,
-            Err(_) => return Err(std::io::Error::other("payload timeout")),
-        };
+        // This legacy feeder stores one state. Grow a single buffer as bytes arrive,
+        // never allocate or duplicate a multi-GB payload just because a peer declared it.
         let mut frame = hdr.to_vec();
-        frame.extend_from_slice(&payload);
+        let n = timeout(
+            Duration::from_secs(300),
+            (&mut s).take(len as u64).read_to_end(&mut frame),
+        )
+        .await??;
+        if n != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
         let frame = Arc::new(frame);
         if len > 4_000_000 {
             *state.lock().unwrap() = Some(frame);
             gwlog!("[cache] cached abci_state: {len} bytes");
         } else if typ == 1 {
-            if let Some(r) = block_round(&payload) {
+            if let Some(r) = block_round(&frame[5..]) {
                 if insert_live(live, r, frame.clone(), cap) {
                     let _ = btx.send(frame);
                 }
@@ -352,14 +352,14 @@ async fn fk_connect(gw_ip: &str, port: u16, greet: &[u8; 8]) -> Option<(TcpStrea
     Some((c, src))
 }
 
-// Read one frame header before `deadline`; None on timeout/EOF/oversized length.
+// Read the wire length before `deadline`. Large bodies are drained in bounded chunks.
 async fn fk_read_hdr(c: &mut TcpStream, deadline: Instant) -> Option<(usize, u8)> {
     let mut hdr = [0u8; 5];
     let left = deadline.saturating_duration_since(Instant::now());
     match timeout(left, c.read_exact(&mut hdr)).await {
         Ok(Ok(_)) => {
             let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-            (len <= 1_500_000_000).then_some((len, hdr[4]))
+            Some((len, hdr[4]))
         }
         _ => None,
     }
@@ -612,6 +612,21 @@ pub(crate) async fn run_fakenode(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fakenode_accepts_a_full_width_header_but_fails_on_a_truncated_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(&[255, 255, 255, 255, 1, 7]).await.unwrap();
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (len, typ) = fk_read_hdr(&mut c, deadline).await.unwrap();
+        assert_eq!((len, typ), (u32::MAX as usize, 1));
+        assert!(!fk_drain(&mut c, len, deadline, &mut [0; 16]).await);
+    }
 
     #[test]
     fn client_block_range_request_matches_captured_frame() {

@@ -222,7 +222,7 @@ pub(super) async fn run_height_references(
                 drop_.push((i, format!("no round above {}", p.progress.last_round), true));
             }
         }
-        drop_.sort_by(|a, b| b.0.cmp(&a.0));
+        drop_.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (i, why, cool) in drop_ {
             let p = polled.remove(i);
             gwlog!("[gw] height reference {} replaced: {why}", p.ip);

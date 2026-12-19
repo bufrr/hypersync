@@ -42,10 +42,10 @@ services:
     build: .
     container_name: hypersync-gw
     restart: unless-stopped
-    # only matters with --cache: worst case ~3 bootstraps in memory (~5.8G each in 2026-10) =
-    # cache blob + 1 refresh capture + the single-flight fallback tap, or 2 cold captures + tap,
-    # ≈ 17.4G. Concurrent replays to N nodes share one Arc'd blob. Without --cache the gateway
-    # uses a few MB (+64MB per in-flight bootstrap).
+    # With --cache, allow for three concurrent bootstraps (~21 GB in 2026-12) plus other
+    # traffic and any replays holding older blobs. Recheck this limit before enabling the
+    # cache as state grows. Three captures near the 9 GB budget can exceed 24 GiB.
+    # Ordinary relays prefetch up to 64 MB per candidate, up to four at once per node.
     mem_limit: 24g
     stop_grace_period: 30s
     networks:

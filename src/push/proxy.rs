@@ -389,11 +389,7 @@ async fn read_first_frame(
     let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
     let mut frame = hdr.to_vec();
     if bootstrap && len > 4_000_000 {
-        if len > 1_500_000_000 {
-            return Err(std::io::Error::other(format!(
-                "implausible abci_state len={len}"
-            )));
-        }
+        // The splice streams the body without allocating the advertised length.
         return Ok(frame);
     }
     if bootstrap && len > 1000 {
@@ -489,8 +485,11 @@ mod tests {
         let mut c = upstream(vec![0, 0, 0, 2, 0, 9, 9]).await;
         assert!(read_first_frame(&mut c, wait, true).await.is_err());
         // bootstrap: a real abci_state frame header is returned (body relayed by the splice)
-        let big = 1_300_000_000u32.to_be_bytes();
-        let mut c = upstream(vec![big[0], big[1], big[2], big[3], 1]).await;
-        assert_eq!(read_first_frame(&mut c, wait, true).await.unwrap().len(), 5);
+        for len in [1_509_344_333, u32::MAX] {
+            let mut hdr = len.to_be_bytes().to_vec();
+            hdr.push(1);
+            let mut c = upstream(hdr.clone()).await;
+            assert_eq!(read_first_frame(&mut c, wait, true).await.unwrap(), hdr);
+        }
     }
 }

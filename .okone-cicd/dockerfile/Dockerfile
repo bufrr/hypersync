@@ -17,7 +17,7 @@ RUN apt-get update \
 COPY --from=builder /build/target/release/hypersync /usr/local/bin/hypersync
 ENTRYPOINT ["/usr/local/bin/hypersync"]
 # default: full gateway in production mode, same args as docker-compose.yml; peers.json is
-# expected at /pd (bind-mount the peerd data dir there). --cache is opt-in (it holds a ~6 GB
-# bootstrap in RAM plus refresh races); append it only with that memory headroom to spare.
+# expected at /pd (bind-mount the peerd data dir there). --cache is opt-in. Allow memory
+# for the full bootstrap, concurrent captures and active replays before enabling it.
 # Override CMD for other subcommands.
 CMD ["gateway", "/pd/peers.json", "--push"]

@@ -83,6 +83,7 @@ impl BootstrapPace {
     }
 
     // One upstream read of `n` bytes that took `waited`; false = the upstream is too slow, cut it.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn on_read(&mut self, n: usize, waited: Duration) -> bool {
         self.total += n as u64;
         if self.total >= BOOTSTRAP_PACE_UNTIL {
@@ -312,6 +313,7 @@ pub(crate) fn node_queue_budget() -> Arc<Semaphore> {
 }
 
 // Wait for budget for `frame`, then queue it. Err = the session's writer is gone.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) async fn queue_frame(
     tx: &mpsc::Sender<QueuedFrame>,
     budget: &Arc<Semaphore>,

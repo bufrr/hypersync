@@ -245,17 +245,14 @@ pub(super) async fn splice_bootstrap_capture(
                     break;
                 }
                 let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                if len > MAX_ABCI_STATE_FRAME {
-                    upstream_gone();
-                    break;
-                }
-                // checked before appending: the frame alone may be up to 1.5GB
-                if capture && blob.len() + 5 + len > MAX_BOOTSTRAP_CAPTURE_BYTES {
+                // A frame that cannot be cached can still be streamed to the node.
+                if capture && blob.len() + hdr.len() + len > MAX_BOOTSTRAP_CAPTURE_BYTES {
                     gwlog!(
-                    "[gw] transparent bootstrap cache tap would exceed max capture size; disabling tap"
-                );
+                        "[gw] transparent bootstrap cache tap would exceed max capture size; disabling tap"
+                    );
                     blob = Vec::new();
                     capture = false;
+                    capture_permit.take();
                 }
                 if !node_write(&mut dw, &hdr, write_limit()).await {
                     break;
@@ -319,7 +316,7 @@ pub(super) async fn splice_bootstrap_capture(
                     let el = win.elapsed();
                     if el >= Duration::from_millis(1500) {
                         let rate = win_bytes as f64 / el.as_secs_f64();
-                        if blob.len() > 1_500_000_000 && rate < 400_000.0 {
+                        if frames > 1 && rate < 400_000.0 {
                             slow += 1;
                             if slow >= 8 && complete_bootstrap_at_frame_boundary(blob.len(), frames)
                             {
@@ -402,9 +399,9 @@ const MIN_BOOTSTRAP_RATE_BYTES_PER_SEC: f64 = 5_000_000.0;
 
 pub(super) const MIN_LIVE_PEERS_FOR_CACHE_REFRESH: usize = 4;
 
-// Concurrent capture buffers (~5.8GB each in 2026-10). Peak = these + the single-flight fallback
-// tap + the current blob (fresh case; a stale blob is freed first): 1 + 1 + 1 fresh, 2 + 1 cold,
-// i.e. ~3 bootstraps (~17.4GB) either way, inside compose's 24g mem_limit.
+// Count the current blob, background captures and the single-flight fallback tap:
+// 1 + 1 + 1 fresh or 0 + 2 + 1 cold. At ~7 GB per bootstrap (2026-12) allow ~21 GB
+// plus active replays and other traffic. Three full budgets can exceed Compose's 24g.
 pub(super) const FRESH_CACHE_REFRESH_MAX_INFLIGHT: usize = 1;
 
 pub(super) const COLD_CACHE_REFRESH_MAX_INFLIGHT: usize = 2;
@@ -497,11 +494,12 @@ pub(super) fn load_bootstrap_cache(
     path: &Path,
     now: u64,
 ) -> std::io::Result<Option<(Vec<u8>, u64)>> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let meta = file.metadata()?;
     let cached_at = meta
         .modified()
         .ok()
@@ -520,7 +518,15 @@ pub(super) fn load_bootstrap_cache(
             meta.len()
         )));
     }
-    let blob = std::fs::read(path)?;
+    if meta.len() > MAX_BOOTSTRAP_CAPTURE_BYTES as u64 {
+        return Err(std::io::Error::other(format!(
+            "disk cache exceeds capture budget: {} bytes",
+            meta.len()
+        )));
+    }
+    // A concurrent refresh can replace the path. Read exactly the size checked on this file.
+    let mut blob = vec![0; meta.len() as usize];
+    std::io::Read::read_exact(&mut file, &mut blob)?;
     let Some(frames) = complete_frame_count(&blob) else {
         return Err(std::io::Error::other(format!(
             "disk cache has incomplete frame boundary: {} bytes",
@@ -616,7 +622,6 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
     // see splice_bootstrap_capture: reserve up front to avoid re-copying gigabytes on Vec growth
     let mut blob: Vec<u8> = Vec::with_capacity(MAX_BOOTSTRAP_CAPTURE_BYTES);
     let t0 = Instant::now();
-    let mut first = true;
     let mut win = Instant::now();
     let mut win_bytes = 0usize;
     let mut slow = 0u32;
@@ -649,43 +654,30 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
             }
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        if first {
-            if len <= 4_000_000 {
-                return Err(bootstrap_capture_err(
-                    format!(
-                        "not serving abci_state {}",
-                        decline_detail(&mut s, hdr[4], len).await
-                    ),
-                    blob.len(),
-                    frames,
-                    t0,
-                ));
-            }
-            first = false;
-        }
-        // Cap a single frame: the only legitimately-large frame is the ~954MB abci_state snapshot;
-        // 1.5GB leaves headroom for state growth while rejecting a bogus/huge length that would
-        // otherwise force a multi-GB allocation (3 of these race concurrently).
-        if len > MAX_ABCI_STATE_FRAME {
+        if frames == 0 && len <= 4_000_000 {
             return Err(bootstrap_capture_err(
-                format!("frame too large len={len}"),
+                format!(
+                    "not serving abci_state {}",
+                    decline_detail(&mut s, hdr[4], len).await
+                ),
                 blob.len(),
                 frames,
                 t0,
             ));
         }
-        // checked BEFORE allocating/appending: the frame alone may be up to 1.5GB
-        if blob.len() + 5 + len > MAX_BOOTSTRAP_CAPTURE_BYTES {
+        // The budget covers the entire capture, independent of the size of its first frame.
+        let before = blob.len();
+        if before + hdr.len() + len > MAX_BOOTSTRAP_CAPTURE_BYTES {
             return Err(bootstrap_capture_err(
                 format!("capture too large with next frame len={len}"),
-                blob.len(),
+                before,
                 frames,
                 t0,
             ));
         }
-        let mut payload = vec![0u8; len];
+        blob.extend_from_slice(&hdr);
         if len > 50_000_000 {
-            // The big frame is the ~954MB abci_state. Read it in chunks and abort early if the
+            // The big frame is the abci_state. Read it in chunks and abort early if the
             // sustained rate is too low to ever deliver the full bootstrap before the per-frame
             // deadline. This frees the slot so the race moves to a faster state-server in ~4s
             // instead of blocking ~60s on one slow peer. (The same peers were rejected before via
@@ -694,7 +686,15 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
             let fstart = Instant::now();
             let mut ok = true;
             while off < len {
-                match timeout(Duration::from_secs(15), s.read(&mut payload[off..])).await {
+                // Read directly into the reserved capture buffer. A header alone must
+                // never cause a frame-sized allocation or an extra copy of the state.
+                let chunk = (len - off).min(1 << 20);
+                match timeout(
+                    Duration::from_secs(15),
+                    (&mut s).take(chunk as u64).read_buf(&mut blob),
+                )
+                .await
+                {
                     Ok(Ok(n)) if n > 0 => off += n,
                     _ => {
                         ok = false;
@@ -710,7 +710,7 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
                             "state-server too slow early len={len} off={off} rate={:.1}MB/s",
                             (off as f64 / el) / 1_000_000.0
                         ),
-                        blob.len(),
+                        before,
                         frames,
                         t0,
                     ));
@@ -719,39 +719,31 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
             if !ok {
                 return Err(bootstrap_capture_err(
                     format!("large frame read failed len={len} off={off}"),
-                    blob.len(),
+                    before,
                     frames,
                     t0,
                 ));
             }
-        } else if !matches!(
-            timeout(Duration::from_secs(60), s.read_exact(&mut payload)).await,
-            Ok(Ok(_))
-        ) {
-            return Err(bootstrap_capture_err(
-                format!("small frame read failed len={len}"),
-                blob.len(),
-                frames,
-                t0,
-            ));
+        } else {
+            let start = blob.len();
+            blob.resize(start + len, 0);
+            if !matches!(
+                timeout(Duration::from_secs(60), s.read_exact(&mut blob[start..])).await,
+                Ok(Ok(_))
+            ) {
+                return Err(bootstrap_capture_err(
+                    format!("small frame read failed len={len}"),
+                    before,
+                    frames,
+                    t0,
+                ));
+            }
         }
-        blob.extend_from_slice(&hdr);
-        blob.extend_from_slice(&payload);
         frames += 1;
-        // total cap: a real bootstrap is ~5.8GB (2026-10); a peer that streams bulk forever (staying above
-        // the rate-drop floor) must not inflate the capture unboundedly (x3 concurrent racers).
-        if blob.len() > MAX_BOOTSTRAP_CAPTURE_BYTES {
-            return Err(bootstrap_capture_err(
-                "capture too large",
-                blob.len(),
-                frames,
-                t0,
-            ));
-        }
         win_bytes += 5 + len;
         // speed gate: right after the abci_state snapshot, require a fast server (else the EVM-KVs
         // capture is slow and the rate-drop detector could mistake a slow tail for the end).
-        if blob.len() >= 900_000_000 && blob.len() < 970_000_000 {
+        if frames == 1 {
             let r = blob.len() as f64 / t0.elapsed().as_secs_f64();
             if r < MIN_BOOTSTRAP_RATE_BYTES_PER_SEC {
                 return Err(bootstrap_capture_err(
@@ -770,7 +762,7 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
             let rate = win_bytes as f64 / el.as_secs_f64();
             // bulk (abci_state + EVM KVs) ends when the rate collapses to the live-block trickle.
             // Require it SUSTAINED (~12s of <400KB/s) so a mid-EVM-KVs slowdown isn't taken for the end.
-            if blob.len() > 1_500_000_000 && rate < 400_000.0 {
+            if frames > 1 && rate < 400_000.0 {
                 slow += 1;
                 if slow >= 8 {
                     if complete_bootstrap_at_frame_boundary(blob.len(), frames) {
@@ -794,10 +786,10 @@ async fn fetch_bootstrap(upstream: &str) -> std::io::Result<Vec<u8>> {
 
 // Race several state-servers for the bootstrap capture instead of trying them one-by-one. A
 // rate-limited peer fails in <1s and is replaced immediately; a slow-but-serving peer would
-// otherwise block the queue while it downloads ~900MB before the speed gate rejects it, so after
+// otherwise block the queue while it downloads a large state. After
 // `hedge` with no winner we add a concurrent attempt to a fresh peer (up to `max_inflight`). The
 // first CLEAN capture wins and the rest are aborted, freeing bandwidth and the per-IP abci_state
-// quota. Note a full 5.8GB capture outlasts the 40s `hedge` below ~145MB/s, so in practice most
+// quota. A 7 GB capture outlasts the 40s `hedge` below ~175 MB/s, so in practice most
 // captures ARE hedged into a second concurrent download (and the hedge timer restarts after every
 // failed attempt). Each in-flight attempt grows its own buffer toward the full bootstrap size.
 pub(super) async fn capture_bootstrap_raced(
@@ -862,7 +854,7 @@ pub(super) async fn capture_bootstrap_raced(
 }
 
 // Longest a transparent bootstrap's cache tap may capture. Headroom over the cache refresh's own
-// limits: its 15 min cold deadline, and ~20 min for a whole bootstrap (~5.8GB) at the 5MB/s its
+// limits: its 15 min cold deadline, and ~23 min for a whole bootstrap (~7 GB) at the 5MB/s its
 // rate spot-check accepts. (The tap's own sustained-rate detector, 400KB/s, only marks the end of
 // the bulk transfer.)
 #[cfg(not(test))]
@@ -1171,6 +1163,88 @@ mod tests {
         assert!(r.upstream_ended);
         assert_eq!(tap.available_permits(), 1);
         node.abort();
+    }
+
+    #[tokio::test]
+    async fn capture_reads_exactly_one_large_frame_then_checks_the_remaining_budget() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut greet = [0; 8];
+            c.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, GREET_TRUE);
+            // Exercise the chunked path with an unaligned end, then a short frame.
+            let len = 50_000_011u32;
+            c.write_all(&len.to_be_bytes()).await.unwrap();
+            c.write_all(&[1]).await.unwrap();
+            tokio::io::copy(&mut tokio::io::repeat(0).take(len as u64), &mut c)
+                .await
+                .unwrap();
+            c.write_all(&[0, 0, 0, 2, 1, 5, 6]).await.unwrap();
+            // The test cache holds 64 MiB total. Do not wait for this body.
+            c.write_all(&20_000_000u32.to_be_bytes()).await.unwrap();
+            c.write_all(&[1]).await.unwrap();
+        });
+        let err = fetch_bootstrap(&addr.to_string())
+            .await
+            .unwrap_err()
+            .to_string();
+        peer.await.unwrap();
+        assert!(
+            err.contains("capture too large with next frame len=20000000"),
+            "{err}"
+        );
+        assert!(err.contains("frames=2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_large_state_disables_only_the_tap_and_releases_its_permit_immediately() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut node = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (down, _) = l.accept().await.unwrap();
+        let upc = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = l.accept().await.unwrap();
+        let tap = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = tap.clone().try_acquire_owned().unwrap();
+        let cached = Arc::new(Mutex::new(None));
+        let hdr = [255, 255, 255, 255, 1]; // maximum wire length exceeds the test cache budget
+        let relay = tokio::spawn(splice_bootstrap_capture(
+            down,
+            upc,
+            hdr,
+            vec![7; 10],
+            CacheSink {
+                boot_blob: cached.clone(),
+                boot_blob_cached_at: Arc::new(AtomicU64::new(0)),
+                disk_cache_path: None,
+            },
+            permit,
+            Duration::from_secs(3),
+            true,
+        ));
+        let mut got = [0; 15];
+        timeout(Duration::from_secs(2), node.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..5], &hdr);
+        assert_eq!(&got[5..], &[7; 10]);
+        assert_eq!(tap.available_permits(), 1);
+        peer.write_all(&[8; 15]).await.unwrap();
+        timeout(Duration::from_secs(2), node.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [8; 15]);
+        drop(peer);
+        let r = timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.upstream_ended);
+        assert_eq!(r.to_node, 30);
+        assert!(lock(&cached).is_none());
     }
 
     #[tokio::test]

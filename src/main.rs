@@ -50,7 +50,7 @@ fn pin_malloc_mmap_threshold() -> bool {
 }
 
 #[tokio::main(flavor = "multi_thread")]
-#[cfg_attr(feature = "hotpath", hotpath::main)]
+#[cfg_attr(feature = "hotpath", hotpath::main(percentiles = [50, 95, 99, 99.9]))]
 async fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if !pin_malloc_mmap_threshold() {

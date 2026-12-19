@@ -98,6 +98,29 @@ enum ClientBlockUpstreamResponse {
     TerminalError(BudgetedFrame),
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn classify_client_blocks(frame: BudgetedFrame) -> ClientBlockUpstreamResponse {
+    // Type 1 carries opaque compressed data. Scanning each multi-MB batch for
+    // control errors is expensive and can match literal bytes in a valid block.
+    if frame[4] == 1 {
+        return ClientBlockUpstreamResponse::Frames(frame);
+    }
+    let rp = &frame[5..];
+    if response_is_peer_only(rp) {
+        ClientBlockUpstreamResponse::PeerOnly
+    } else if response_has_no_client_blocks(rp)
+        || response_has_client_block_round_too_large(rp)
+        || response_is_structured_round_too_large(rp)
+    {
+        ClientBlockUpstreamResponse::TerminalError(frame)
+    } else if response_has_client_block_round_too_small(rp) {
+        ClientBlockUpstreamResponse::RangeTooSmall(frame)
+    } else {
+        ClientBlockUpstreamResponse::Frames(frame)
+    }
+}
+
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 async fn fetch_client_blocks_from_peer(
     ip: String,
     req: Arc<Vec<u8>>,
@@ -138,25 +161,10 @@ async fn fetch_client_blocks_from_peer(
         let mut frame = vec![0u8; 5 + rl];
         frame[..5].copy_from_slice(&rh);
         timeout(Duration::from_secs(12), upc.read_exact(&mut frame[5..])).await??;
-        let rp = &frame[5..];
-        if response_is_peer_only(rp) {
-            return Ok(ClientBlockUpstreamResponse::PeerOnly);
-        }
-        let terminal = response_has_no_client_blocks(rp)
-            || response_has_client_block_round_too_large(rp)
-            || response_is_structured_round_too_large(rp);
-        let too_small = response_has_client_block_round_too_small(rp);
-        let frame = BudgetedFrame {
+        Ok(classify_client_blocks(BudgetedFrame {
             bytes: frame,
             _budget: budget,
-        };
-        Ok(if terminal {
-            ClientBlockUpstreamResponse::TerminalError(frame)
-        } else if too_small {
-            ClientBlockUpstreamResponse::RangeTooSmall(frame)
-        } else {
-            ClientBlockUpstreamResponse::Frames(frame)
-        })
+        }))
     }
     .await;
     (ip, result)
@@ -936,6 +944,49 @@ mod tests {
         assert!(should_fetch_forward_client_blocks(4002));
         assert!(!should_fetch_forward_client_blocks(4001));
         assert!(!should_fetch_forward_client_blocks(4003));
+    }
+
+    #[test]
+    fn client_block_data_is_opaque_and_control_errors_are_classified() {
+        use ClientBlockUpstreamResponse::*;
+        let reply = |typ, payload: &[u8]| {
+            let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+            bytes.push(typ);
+            bytes.extend_from_slice(payload);
+            let budget = CLIENT_BLOCK_RESPONSE_BYTES
+                .try_acquire_many(bytes.len() as u32)
+                .unwrap();
+            classify_client_blocks(BudgetedFrame {
+                bytes,
+                _budget: budget,
+            })
+        };
+        // LZ4 literals can contain the very same text as a peer refusal.
+        let compressed = lz4_flex::block::compress_prepend_size(b"Peer-only request");
+        assert!(response_is_peer_only(&compressed));
+        let Frames(batch) = reply(1, &compressed) else {
+            panic!("a valid batch was mistaken for a peer refusal");
+        };
+        assert_eq!(&batch[5..], compressed);
+        assert!(matches!(reply(0, &STRUCTURED_PEER_ONLY), PeerOnly));
+        assert!(matches!(reply(0, b"Peer-only request"), PeerOnly));
+        assert!(matches!(
+            reply(0, b"client block round too small"),
+            RangeTooSmall(_)
+        ));
+        assert!(matches!(
+            reply(0, b"no client blocks to serve"),
+            TerminalError(_)
+        ));
+        assert!(matches!(
+            reply(0, b"client block round too large"),
+            TerminalError(_)
+        ));
+        assert!(matches!(
+            reply(0, &[0, 1, 6, 252, 1, 2, 3, 4, 252, 0, 2, 3, 4]),
+            TerminalError(_)
+        ));
+        assert!(matches!(reply(0, b"other control"), Frames(_)));
     }
 
     #[test]

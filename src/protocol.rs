@@ -332,9 +332,7 @@ pub(crate) fn complete_frame_count(buf: &[u8]) -> Option<u64> {
             return None;
         }
         let len = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-        if len > 1_500_000_000 {
-            return None;
-        }
+        // Validate against the bytes we actually have, including truncated u32::MAX frames.
         let next = off.checked_add(5)?.checked_add(len)?;
         if next > buf.len() {
             return None;
@@ -707,6 +705,11 @@ mod tests {
         blob.extend_from_slice(&0u32.to_be_bytes());
         blob.push(2);
         assert_eq!(complete_frame_count(&blob), Some(2));
+
+        let mut truncated = blob.clone();
+        truncated.extend_from_slice(&u32::MAX.to_be_bytes());
+        truncated.push(1);
+        assert_eq!(complete_frame_count(&truncated), None);
 
         blob.push(9);
         assert_eq!(complete_frame_count(&blob), None);

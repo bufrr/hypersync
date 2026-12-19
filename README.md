@@ -33,9 +33,9 @@ Point each node at the gateway in `override_gossip_config.json` and restart it:
 
 - **Same host:** the node's compose project joins the external `hypersync_gwnet` network and dials `172.28.0.10`. Whitelist its gwnet address, or the default dynamic pool `172.28.0.128/25`.
 - **Other hosts:** add each remote node's public IPv4 source address or CIDR to `HYPERSYNC_NODE_WHITELIST`; the node dials the gateway host's public IPv4 address directly, with no VPN required. Use IPv4: under Compose an IPv6 connection reaches the gateway through Docker's proxy from `172.28.0.1`, so a node's IPv6 address can never be whitelisted. `HYPERSYNC_PUBLIC_BIND` optionally limits the host address on which the gateway publishes 4000-4010.
-- Smoke test: `docker run --rm --network hypersync_gwnet hypersync:latest fakenode 172.28.0.10 --rpc --label smoke`
+- Smoke test: `docker run --rm --network hypersync_gwnet hypersync:latest fakenode 172.28.0.10 --rpc --label smoke`. Its `boot=PASS` means at least 5.2 GB and 4,000 frames reached the client. Verify full state loading and catch-up with an actual node.
 
-> **Whitelist only your nodes.** A whitelisted source can trigger a ~5.8 GB bootstrap relay. The gateway refuses to start with an empty whitelist. The gwnet bridge gateway `172.28.0.1` must never be covered: Docker's userland proxy makes forwarded IPv6 and hairpin connections arrive from that address, so covering it would whitelist the whole internet. The gateway therefore rejects (logs and never installs) a `/0` or any entry containing its own default gateway, such as `172.28.0.0/24`. Non-whitelisted sources receive only the [public probe answers](#public-probe-answers).
+> **Whitelist only your nodes.** A whitelisted source can trigger a multi-gigabyte bootstrap relay (about 7 GB on 2026-12-19). The gateway refuses to start with an empty whitelist. The gwnet bridge gateway `172.28.0.1` must never be covered: Docker's userland proxy makes forwarded IPv6 and hairpin connections arrive from that address, so covering it would whitelist the whole internet. The gateway therefore rejects (logs and never installs) a `/0` or any entry containing its own default gateway, such as `172.28.0.0/24`. Non-whitelisted sources receive only the [public probe answers](#public-probe-answers).
 
 ## Modes
 
@@ -51,7 +51,7 @@ Point each node at the gateway in `override_gossip_config.json` and restart it:
 Gateway flags:
 
 - **`--push`** (recommended): live blocks pass through the gateway's checks (below) instead of a raw splice, and a bad upstream ends the session so the node reconnects to a fresh one.
-- **`--cache`**: keep the full bootstrap (~5.8 GB) in memory and on disk and replay it to cold-starting nodes, avoiding the per-IP abci_state rate limit. Holds up to ~3 bootstraps at once (~17 GB: the cache plus a refresh capture and a fallback tap), which pushed a 64 GB host shared with an hl-node past hl-visor's low-memory restart threshold — so it is off by default. A capture is installed only if it ends in live blocks, but a hostile state peer could still append a few fake ones to an incomplete state; enable it only with state peers you trust. Without it, a node restart bootstraps from a peer that is serving state right now (the gateway remembers recent state servers).
+- **`--cache`** keeps a full bootstrap in memory and on disk for reuse across node restarts. A refresh and a fallback capture can run alongside the current cache. Allow for three bootstraps in memory (roughly 21 GB at December 2026 sizes) plus other traffic. Each capture has a 9 GB total budget. If the transparent relay exceeds that budget, it stops recording and continues forwarding. Caching is off by default. Enable it only with trusted state peers because a peer can append plausible live blocks to an incomplete state.
 
 ## Public probe answers
 
@@ -150,6 +150,8 @@ The node's 4002 stays pinned to the shared stream's peer, never to a sibling.
 
 **Pool.** Re-read every 30 s; a missing or empty `peers.json` keeps the previous pool.
 
+**Bootstrap selection.** The [state frame](docs/hl-p2p-protocol.md#7-bootstrap-stream--send_abcitrue-on-4001-confirmed) uses an unsigned 32-bit length. The gateway prefetches up to 64 MB per candidate, measures the transfer rate and estimates whether the rest will arrive before the node's deadline. A 1.5 GB fixed cutoff rejected valid mainnet states in December 2026. Live blocks use a separate 8 MB limit.
+
 **Bootstrap relay.** A state server that sends nothing for 60 s ends the relay so the node retries elsewhere; one that ends before delivering the whole abci_state is no longer tried first. One that keeps sending below 1 MB/s (measured over 120 s of waiting on it, so a node pausing to load the abci_state doesn't count) is cut too, and skipped as a bootstrap source for 20 minutes, 5 for a priority peer (it can still serve live blocks), so the node's reconnect lands on another server. Past 5.2 GB (the EVM KV tail, or the live stream once the bootstrap is done) the floor drops to 400 KB/s, and past 7 GB pacing stops. A server the node itself gives up on before the abci_state is through (hl-node drops a stalled state read after ~20-30 s) is skipped the same way. If every candidate was cut recently, the gateway keeps a slow server rather than restart the bootstrap forever: it logs `keeping a slow server this time` and only the 60 s silence cut applies.
 
 **Client blocks (4002).** The node's active peer answers alone for 2 s (on an exclusive tier only a priority active; a pool active gets no head start while a priority peer is usable, since a pool peer's 4002 can lag the tip), then up to 8 others are hedged in — on an exclusive tier the other priority peers first, and the pool only once every one of them has failed that request or 6 s have passed (a priority peer silent that long cools down). 15 s per request, at most 8 requests at once.
@@ -188,7 +190,7 @@ Each standby is one more live stream (~1-2 MB/s) from the gateway's IP, buffers 
 - Plaintext TCP on 4000-4010: 4001 = bootstrap and live blocks, 4002 = gossip RPC (client blocks, `query_peers`).
 - Frames are `[u32 BE length][type][payload]`; type 0 = control, 1 = data. The 8-byte greeting carries `send_abci` and the broadcast group.
 - Blocks are lz4 (u32-LE size prefix). Since 2026-10 the round is found by scanning the first 0x400 decompressed bytes for `0xfc R 0xfc R-1 0xfc R-2` (it used to sit at 0x5e).
-- A full bootstrap is ~5.8 GB (abci_state ~1.3 GB + EVM KVs, 2026-10) and abci_state is rate-limited per source IP.
+- A full mainnet bootstrap transferred about 7 GB on 2026-12-19, including a 1.51 GB abci_state frame and a separate EVM checkpoint. State requests are rate-limited per source IP.
 
 More detail: [`docs/hl-p2p-protocol.md`](docs/hl-p2p-protocol.md), [`docs/deploy-existing-hlnode.md`](docs/deploy-existing-hlnode.md).
 
@@ -201,3 +203,9 @@ cargo clippy --release --all-targets -- -D warnings
 ```
 
 `soak-test.sh` monitors a running node + gateway over time (block rate, sync source, errors). The gateway pins glibc's mmap threshold at 1 MiB so large 4002 buffers are returned to the OS; steady-state memory is a few MB.
+
+### Profiling a gateway
+
+Build a separate release binary with `cargo build --release --locked --features hotpath` and start it with the usual gateway arguments and environment. From the same network namespace, read the live profile with `curl -fsS http://127.0.0.1:6770/functions_timing`. The `hotpath-alloc` feature also exposes `/functions_alloc`. Keep the profiler on loopback.
+
+The profile reports P50, P95, P99 and P99.9. `try_fast_bootstrap_peer` includes the upstream handshake and bounded prefetch. `fetch_client_blocks_from_peer` includes network time, while `classify_client_blocks` measures just the decision on a complete 4002 frame. On the shared live stream, compare `block_round`, `is_new`, `queue_frame` and `deliver` with the node's block times. Confirm throughput with a regular release build because profiling adds overhead.

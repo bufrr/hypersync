@@ -48,7 +48,7 @@ flowchart LR
 
 ## 2. 关键结论
 
-- **白名单是公网安全边界。** 白名单内来源能触发约 5.8 GB 的状态数据转发，只填写自己的节点来源 IP/CIDR。
+- **白名单是公网安全边界。** 白名单内来源能触发数 GB 的状态数据转发（2026-12-19 主网约 7 GB），只填写自己的节点来源 IP/CIDR。
   网关拒绝以空白名单启动；`HYPERSYNC_NODE_WHITELIST` 与 `data/node_whitelist.txt` 每 30 s 重读，删除条目只影响新连接。
 - **资源**：单节点测试中网关与 peerd 合计 < 100 MB 内存（网关峰值实测 69 MB，稳态约 6 MB；peerd ~18 MB），
   CPU ~1%。不开 `--cache` 时，每个进行中的冷启动会让网关多占约 64 MB，多个节点同时冷启动时相应增加。内存压力全部来自 hl-node：同机测试里它从 ~15 GiB 涨到 30+ GiB，62 GB 主机上每 3~6 小时低内存重启一次，
@@ -202,7 +202,9 @@ cd /opt/hypersync && docker compose up -d gw peerd
 cd ~/node && docker compose up -d
 ```
 
-全新数据卷的节点冷启动实测约 7 分钟追平：几秒内网关给它转发状态数据，2–3 分钟后接上实时区块。
+全新数据卷冷启动所需时间取决于状态服务器、链头距离和本机执行速度。2026-12-19 实测从高度
+`1263470000` 的检查点启动，网关选源和接收 1,509,674,938 字节的 abci_state 共用 10.39 秒，
+节点从启动到逐块延迟首次降到 1 秒以内共用 4 分 51 秒。以节点的实际执行高度和延迟判断是否追平。
 
 冷启动过程（2026-11-15 在 16 核 Linode 上实测，状态服务器约 24 MB/s；详见 `docs/hl-p2p-protocol.md` §7a）：
 
@@ -240,11 +242,20 @@ docker logs hypersync-gw 2>&1 | grep "\[gw\] \[public\]" | tail -1     # 启动 
 #   [gw] [public] last 600s: 4001 probes=... | ... other ports=... busy=0 | from priority peers=...
 ```
 
-节点延迟。逐块记录 `begin_block_wall_time - block_time`，正常 0.7~1 s，整点前后会有 2 s 左右的停顿：
+节点延迟按 `begin_block_wall_time - block_time` 计算。下方验收使用
+`node_fast_block_times`，整点前后可能出现几秒停顿。排查时同时看同一高度的两份记录。
 
 ```sh
-sudo tail -1 /var/lib/docker/volumes/hyperliquid_hl-data/_data/node_fast_block_times/$(date -u +%Y%m%d)
+for series in node_fast_block_times node_slow_block_times; do
+    echo "$series"
+    sudo tail -1 "/var/lib/docker/volumes/hyperliquid_hl-data/_data/$series/$(date -u +%Y%m%d)"
+done
 ```
+
+节点每 10,000 块[写一次状态快照](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/nodes/l1-data-schemas)。
+2026-12-19 在限制为 14 GiB 内存的测试节点上，写快照期间 slow 记录一度落后 23.43 秒，
+同一高度的 fast 记录只落后 0.44 秒。遇到类似情况，请同时检查网关的分发计数、节点内存和 I/O 等待，
+并单独测量业务实际读取的接口或文件的新鲜度。
 
 通过标准（至少观察 30 分钟）：
 
@@ -334,6 +345,7 @@ services:
 | `[gw] bootstrap via <peer> below 1000 KB/s after N MB; cutting it` | 状态服务器在等待它的 120 s 里平均不到 1 MB/s（超过 5.2 GB 后门槛降到 400 KB/s，超过 7 GB 不再检查）。网关切断，20 分钟内（优先级 peer 为 5 分钟）不再用它做冷启动（仍可提供实时区块），节点几秒内换服务器重新冷启动 | 正常。同一个节点反复出现说明可用的状态服务器都很慢：看 peerd 的 `live` 数 |
 | `[gw] [<node>] bootstrap via <peer> ended inside the abci_state (N of M MB); not used for bootstraps for 20 min` | 状态服务器在 abci_state 中途停住，节点自己约 20–30 s 后放弃（节点日志 `could not read abci state ... deadline has elapsed`）。20 分钟内（优先级 peer 为 5 分钟）不再用它做冷启动 | 正常；节点重启也会触发一次。优先级 peer 被标记时冷启动先换另一个优先级 peer，三个都被标记才用公开池 |
 | `[gw] bootstrap candidate <peer> too slow for the node's abci_state deadline (X MB/s, needs Y)` | 节点从连上起只给 abci_state 约 60 s（选服务器的时间也算在内）。这个候选按预取速率赶不上，网关换下一个，节点不用等 60 s 超时再重来 | 正常；只出现这一行而没有后续 `node bootstrap via` 时，看 peerd 的 `live` 数 |
+| 旧版网关反复报 `no peer serving abci_state`、选源失败汇总里有 `other`，节点报 `early eof` | 旧版拒收超过 1,500,000,000 字节的状态帧。2026-12-19 主网帧长已达 1,509,344,333 字节 | 升级网关后重试。新版每个候选最多预读 64 MB，按实测速率和节点剩余时间选源。可选缓存的总预算用尽后，透明转发仍会继续 |
 | `every bootstrap candidate trickled recently; keeping a slow server this time (no rate cut)` | 候选的状态服务器 20 分钟内都被切过。为免无限重下，这次保留慢服务器，只按 60 s 无数据切断 | 冷启动会很慢但能完成；持续出现说明 peer 池太小或本机 IP 被普遍限速 |
 | `no peer serving abci_state right now` | 这一轮没找到愿意发状态的服务器 | 偶尔正常；持续出现时检查本机公网 4001/4002 是否有应答（`[gw] [public]` 统计） |
 | 节点日志 `Evm Kvs read error: early eof` | 冷启动在 EVM KVs 阶段断了，节点会从头再下 | 偶发且紧跟一条 `cutting it` 是预期的；没有 `cutting it` 却反复出现，说明连接在别处被断（节点重启、网关重启） |
@@ -375,8 +387,12 @@ docker compose up -d gw peerd                             # overlay 由 COMPOSE_
 ## 13. 状态缓存 `--cache`（可选，默认关闭）
 
 默认 `gateway /pd/peers.json --push` 不缓存状态数据：节点冷启动时网关透明转发一个正在提供状态的 peer
-（独占模式下优先用优先级 peer）。开启 `--cache` 后网关会常驻一份完整状态（~5.8 GB），最多同时 ~3 份（~17 GB）。
-和 hl-node 同机时，这曾把主机推过 hl-visor 的低内存重启阈值。
+（独占模式下优先用优先级 peer）。开启 `--cache` 后，网关会常驻一份完整状态。加上刷新和透明转发时的采集，
+按同时保留三份估算，2026-12-19 约需 21 GB，另需预留其他流量和回放所用的内存。和 hl-node 同机时，
+这曾把主机推过 hl-visor 的低内存重启阈值。
+
+每次采集的 9 GB 预算覆盖状态帧、检查点和实时区块。超过预算会停止采集，透明转发仍会继续。
+三份都接近预算时，光缓存就可能超过 Compose 默认的 `24g` 内存限制。启用前请按当前主网体积核算余量。
 
 开启方法：在 `docker-compose.yml` 的 gw `command` 末尾加 `"--cache"` 后 `up -d`。日志里会出现 `bootstrap cache persisted`，
 并生成 `data/bootstrap.cache`（超过 8 分钟的缓存不会回放）。注意：

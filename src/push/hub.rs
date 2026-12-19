@@ -179,6 +179,7 @@ impl Fanout {
         self.round.load(Ordering::Acquire)
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn deliver(&self, f: HubFrame) {
         if let Some(r) = f.round {
             self.round.fetch_max(r, Ordering::AcqRel);
