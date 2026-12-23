@@ -46,7 +46,6 @@ Point each node at the gateway in `override_gossip_config.json` and restart it:
 | `proxy <ip1,ip2,...> [--push]` | Failover proxy over a fixed upstream list instead of peerd's pool. |
 | `relay <ip>` | Plain relay of 4000-4010 to one upstream. |
 | `fakenode <gw-ip> [--rpc] [--live-secs N] [--label X]` | Synthetic node for testing a gateway. |
-| `cache`, `mock`, `bench`, `<port> <peers>` | Testing only. |
 
 Gateway flags:
 
@@ -161,7 +160,7 @@ The node's 4002 stays pinned to the shared stream's peer, never to a sibling.
 IPv4 addresses hypersync never connects to, however they are advertised (gossip roots, the crawl, `peers.json`, the priority list, a CLI upstream). Exact match only.
 
 - Sources: `HYPERSYNC_IP_BLACKLIST` plus `ip_blacklist.txt` in the data dir (`data/ip_blacklist.txt` in compose, shared by gateway and peerd): one IP per line, `#` comments allowed.
-- The gateway re-reads the file every 30 s and peerd every cycle, so edits apply without a restart (`proxy`/`relay`/`cache` read `$HYPERSYNC_DATA` once at start).
+- The gateway re-reads the file every 30 s and peerd every cycle, so edits apply without a restart (`proxy`/`relay` read `$HYPERSYNC_DATA` once at start).
 - Every upstream dial goes through the check. Candidates are also filtered so selection never wastes a dial or a priority slot on them.
 - A session already on a newly blacklisted peer ends within ~5 s of the reload (with hot standbys, it switches to a standby instead). peerd drops it from its candidates and rewrites `peers.json`.
 
