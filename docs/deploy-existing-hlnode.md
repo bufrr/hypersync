@@ -230,6 +230,7 @@ docker logs -f hypersync-gw 2>&1 | grep -E "bootstrap|selected live|session (sta
 
 ```text
 [gw] [<node>] node bootstrap via prio-N tier=prio (abci_state ... bytes, prefetched 64 MB); active set
+[gw] [<node>] bootstrap loaded: first catch-up request after N MB (abci_state M MB), Ss after the greeting
 [gw] [<node>] selected live peer prio-N tier=prio first_round=... greeting=...
 ```
 
@@ -344,6 +345,8 @@ services:
 |---|---|---|
 | `[gw] bootstrap via <peer> below 1000 KB/s after N MB; cutting it` | 状态服务器在等待它的 120 s 里平均不到 1 MB/s（超过 5.2 GB 后门槛降到 400 KB/s，超过 8.4 GB 不再检查）。网关切断，20 分钟内（优先级 peer 为 5 分钟）不再用它做冷启动（仍可提供实时区块），节点几秒内换服务器重新冷启动 | 正常。同一个节点反复出现说明可用的状态服务器都很慢：看 peerd 的 `live` 数 |
 | `[gw] [<node>] bootstrap via <peer> ended inside the abci_state (N of M MB); not used for bootstraps for 20 min` | 状态服务器在 abci_state 中途停住，节点自己约 20–30 s 后放弃（节点日志 `could not read abci state ... deadline has elapsed`）。20 分钟内（优先级 peer 为 5 分钟）不再用它做冷启动 | 正常；节点重启也会触发一次。优先级 peer 被标记时冷启动先换另一个优先级 peer，三个都被标记才用公开池 |
+| `[gw] [<node>] bootstrap loaded: first catch-up request after N MB (abci_state M MB), Ss after the greeting` | 节点第一次在 4002 上请求区块区间，说明 abci_state 和 EVM KVs 已收完。N 就是这次冷启动的大小（略偏大，含少量实时区块） | 正常。用 N 判断主网冷启动数据的增长 |
+| `[gw] [<node>] bootstrap via <peer> ended at N MB (abci_state M MB) after Ss: ...` | 冷启动连接结束。N 是整条连接发给节点的字节，包含之后的实时区块，不能当作冷启动的大小 | 看冒号后的结束方：节点、服务器，或因太慢被切断 |
 | `[gw] bootstrap candidate <peer> too slow for the node's abci_state deadline (X MB/s, needs Y)` | 节点从连上起只给 abci_state 约 60 s（选服务器的时间也算在内）。这个候选按预取速率赶不上，网关换下一个，节点不用等 60 s 超时再重来 | 正常；只出现这一行而没有后续 `node bootstrap via` 时，看 peerd 的 `live` 数 |
 | 旧版网关反复报 `no peer serving abci_state`、选源失败汇总里有 `other`，节点报 `early eof` | 旧版拒收超过 1,500,000,000 字节的状态帧。2026-12-19 主网帧长已达 1,509,344,333 字节 | 升级网关后重试。新版每个候选最多预读 64 MB，按实测速率和节点剩余时间选源。可选缓存的总预算用尽后，透明转发仍会继续 |
 | `every bootstrap candidate trickled recently; keeping a slow server this time (no rate cut)` | 候选的状态服务器 20 分钟内都被切过。为免无限重下，这次保留慢服务器，只按 60 s 无数据切断 | 冷启动会很慢但能完成；持续出现说明 peer 池太小或本机 IP 被普遍限速 |

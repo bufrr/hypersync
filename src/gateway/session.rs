@@ -7,7 +7,7 @@ use crate::push::{
 };
 use crate::util::lock;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -582,6 +582,13 @@ async fn transparent_bootstrap(
     } else {
         None
     };
+    let state_frame = 5 + abci_len as u64;
+    let to_node = Arc::new(AtomicU64::new(0));
+    *lock(&node.bootstrap_relay) = Some(BootstrapRelay {
+        greeted: node_greeted,
+        state_frame,
+        to_node: Arc::downgrade(&to_node),
+    });
     let relayed = if let Some(permit) = tap_permit {
         splice_bootstrap_capture(
             down,
@@ -596,6 +603,7 @@ async fn transparent_bootstrap(
             permit,
             RELAY_UPSTREAM_IDLE,
             !last_resort,
+            to_node,
         )
         .await
     } else {
@@ -626,17 +634,31 @@ async fn transparent_bootstrap(
         // connection (2026-10-21 2-node soak: 68MB resident for 25+ min).
         let prefetched = (hdr.len() + payload_prefix.len()) as u64;
         drop(payload_prefix);
-        let mut r = splice_bootstrap(
+        to_node.fetch_add(prefetched, Ordering::Relaxed);
+        splice_bootstrap(
             down,
             upc,
             Some(RELAY_UPSTREAM_IDLE),
             started,
             (!last_resort).then(|| BootstrapPace::new(prefetched)),
+            to_node,
         )
-        .await;
-        r.to_node += prefetched;
-        r
+        .await
     };
+    // includes the live blocks sent after the bootstrap, for as long as the relay ran
+    gwlog!(
+        "[gw] [{}] bootstrap via {}{ip} ended at {} MB (abci_state {} MB) after {}s: {}",
+        node.ip,
+        if from_sibling { "sibling " } else { "" },
+        relayed.to_node / 1_000_000,
+        state_frame / 1_000_000,
+        node_greeted.elapsed().as_secs(),
+        match (relayed.too_slow, relayed.upstream_ended) {
+            (true, _) => "cut, too slow",
+            (_, true) => "the server ended it",
+            _ => "the node ended it",
+        }
+    );
     // remembered above so concurrent bootstraps benefit at once; a server whose side ended the
     // relay before the whole bootstrap (abci_state + EVM KVs) was through must not head the next
     // one (a node that left mid-transfer says nothing about the server)
@@ -650,7 +672,6 @@ async fn transparent_bootstrap(
     // progress: "could not read abci state ... deadline has elapsed"), before the 60 s idle cut and
     // long before a rate window. The node ending the relay hides that from upstream_ended, so a
     // relay that ended inside the abci_state frame counts as the server's failure too.
-    let state_frame = 5 + abci_len as u64;
     let ended_in_state = !relayed.too_slow && relayed.to_node < state_frame;
     // A sibling relay that ended short of a whole bootstrap failed for sure: skip that sibling now.
     // One that ended past it may or may not have completed (bytes can't tell): remembered, and
@@ -660,18 +681,12 @@ async fn transparent_bootstrap(
             ctx.slow_state_servers
                 .mark_for(&ip, Instant::now(), SIBLING_SLOW_TTL);
             gwlog!(
-                "[gw] [{}] bootstrap via sibling {ip} ended at {} MB, short of a bootstrap; not asked again for {} min",
+                "[gw] [{}] bootstrap via sibling {ip} ended short of a bootstrap; not asked again for {} min",
                 node.ip,
-                relayed.to_node / 1_000_000,
                 SIBLING_SLOW_TTL.as_secs() / 60
             );
         } else {
             *lock(&node.last_sibling_bootstrap) = Some((ip.clone(), Instant::now()));
-            gwlog!(
-                "[gw] [{}] bootstrap via sibling {ip} ended at {} MB",
-                node.ip,
-                relayed.to_node / 1_000_000
-            );
         }
     } else if relayed.too_slow || ended_in_state {
         let ttl = ctx
@@ -937,6 +952,8 @@ pub(super) async fn handle_4001_live(
 mod tests {
     use super::*;
     use crate::priority::BootstrapPolicy;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     #[test]
     fn a_session_fault_cools_the_peer_down_for_the_next_selection() {
@@ -987,5 +1004,83 @@ mod tests {
         let later = now + SESSION_FAULT_COOLDOWN + Duration::from_secs(1);
         assert_eq!(cooldown.usable(pool.clone(), later), pool);
         assert!(lock(&cooldown.0).is_empty());
+    }
+
+    // A bootstrap (abci_state, then EVM KVs) goes to a node, tapped into --cache or not; the node's
+    // first 4002 range query takes the size reading, a height query doesn't.
+    #[tokio::test]
+    async fn the_first_range_query_reads_the_size_of_the_bootstrap() {
+        const STATE: usize = 6_000_000;
+        const KVS: usize = 3_000_000;
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            (c, l.accept().await.unwrap().0)
+        }
+        for cache in [false, true] {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let upstream = l.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                s.read_exact(&mut [0u8; 8]).await.unwrap();
+                for len in [STATE, KVS] {
+                    let mut f = (len as u32).to_be_bytes().to_vec();
+                    f.push(1);
+                    f.resize(5 + len, 7);
+                    s.write_all(&f).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let mut ctx = super::super::tests::routing_ctx();
+            ctx.cache_coldstart = cache;
+            let node = Arc::new(NodeState::new([172, 28, 0, 201].into(), 0));
+            let (mut node_end, gw_end) = tcp_pair().await;
+            let relay = tokio::spawn(handle_4001_bootstrap(
+                gw_end,
+                node.clone(),
+                vec![upstream],
+                crate::protocol::GREET_TRUE,
+                ctx.clone(),
+            ));
+            let whole = 5 + STATE + 5 + KVS;
+            let mut got = vec![0u8; whole];
+            timeout(Duration::from_secs(10), node_end.read_exact(&mut got))
+                .await
+                .expect("the node got its bootstrap")
+                .unwrap();
+            let sent = || {
+                let relay = lock(&node.bootstrap_relay);
+                let r = relay.as_ref()?;
+                assert_eq!(r.state_frame, 5 + STATE as u64);
+                Some(r.to_node.upgrade().unwrap().load(Ordering::Relaxed))
+            };
+            // counted just after the write the node read
+            for _ in 0..100 {
+                if sent() == Some(whole as u64) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(sent(), Some(whole as u64), "cache={cache}");
+
+            let height = vec![0, 0, 0, 1, 0, 2];
+            for (query, reads) in [(height, false), (client_block_range_request(1, 100), true)] {
+                let (mut rpc, gw_rpc) = tcp_pair().await;
+                rpc.write_all(&query).await.unwrap();
+                let serving = tokio::spawn(serve_client_blocks(
+                    gw_rpc,
+                    node.clone(),
+                    ctx.priority.clone(),
+                    Vec::new(),
+                    ctx.rr.clone(),
+                    ctx.freshest.clone(),
+                    None,
+                ));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(sent().is_none(), reads, "cache={cache} query={query:?}");
+                serving.abort();
+            }
+            relay.abort();
+        }
     }
 }

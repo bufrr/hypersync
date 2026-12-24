@@ -115,6 +115,8 @@ pub(super) async fn splice_bootstrap_capture(
     upstream_idle: Duration,
     // false: the last-resort relay that keeps a slow server (see splice_bootstrap)
     paced: bool,
+    // bytes sent to the node, counted as they go
+    delivered: Arc<AtomicU64>,
 ) -> Relayed {
     let up_ip = upc
         .peer_addr()
@@ -124,9 +126,8 @@ pub(super) async fn splice_bootstrap_capture(
     let (mut ur, mut uw) = upc.into_split();
     let started = Instant::now();
     let write_limit = move || bootstrap_write_timeout(started, Instant::now());
-    // bytes relayed to the node, and whether the upstream side ended the relay (closed, failed,
-    // went silent for `upstream_idle`, or sent a malformed frame) rather than the node
-    let delivered = Arc::new(AtomicU64::new(0));
+    // whether the upstream side ended the relay (closed, failed, went silent for `upstream_idle`,
+    // or sent a malformed frame) rather than the node
     let upstream_ended = Arc::new(AtomicBool::new(false));
     let too_slow = Arc::new(AtomicBool::new(false));
     let prefetched = (first_hdr.len() + first_payload_prefix.len()) as u64;
@@ -1156,6 +1157,7 @@ mod tests {
                 permit,
                 Duration::from_millis(200),
                 true,
+                Arc::default(),
             ),
         )
         .await
@@ -1222,6 +1224,7 @@ mod tests {
             permit,
             Duration::from_secs(3),
             true,
+            Arc::default(),
         ));
         let mut got = [0; 15];
         timeout(Duration::from_secs(2), node.read_exact(&mut got))
@@ -1283,6 +1286,7 @@ mod tests {
                 permit,
                 Duration::from_millis(200),
                 true,
+                Arc::default(),
             ),
         )
         .await
@@ -1339,6 +1343,7 @@ mod tests {
             permit,
             Duration::from_millis(200),
             true,
+            Arc::default(),
         ));
         tokio::time::sleep(MAX_TAP_CAPTURE + Duration::from_millis(250)).await;
         assert_eq!(tap.available_permits(), 1, "tap dropped after its deadline");
@@ -1395,6 +1400,7 @@ mod tests {
                 permit,
                 Duration::from_millis(200),
                 true,
+                Arc::default(),
             ),
         )
         .await
@@ -1440,6 +1446,7 @@ mod tests {
                 permit,
                 Duration::from_millis(200),
                 true,
+                Arc::default(),
             ),
         )
         .await

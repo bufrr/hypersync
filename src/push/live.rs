@@ -122,21 +122,23 @@ pub(crate) async fn splice_with_idle(
     upc: TcpStream,
     upstream_idle: Option<Duration>,
 ) -> Relayed {
-    relay(down, upc, upstream_idle, None).await
+    relay(down, upc, upstream_idle, None, Arc::default()).await
 }
 
 // splice_with_idle for a bootstrap connection whose writes to the node began at `since`: its
 // writes may stall for BOOTSTRAP_NODE_WRITE_TIMEOUT during its first BOOTSTRAP_SLOW_WINDOW, and
 // with a `pace` an upstream below its floor is cut (see both). No pace = the last-resort relay
-// that keeps a slow server (only the idle cut applies).
+// that keeps a slow server (only the idle cut applies). `to_node` counts the bytes sent to the node
+// as they go; the caller has already counted what it sent before the splice.
 pub(crate) async fn splice_bootstrap(
     down: TcpStream,
     upc: TcpStream,
     upstream_idle: Option<Duration>,
     since: Instant,
     pace: Option<BootstrapPace>,
+    to_node: Arc<AtomicU64>,
 ) -> Relayed {
-    relay(down, upc, upstream_idle, Some((since, pace))).await
+    relay(down, upc, upstream_idle, Some((since, pace)), to_node).await
 }
 
 async fn relay(
@@ -144,6 +146,7 @@ async fn relay(
     upc: TcpStream,
     upstream_idle: Option<Duration>,
     bootstrap: Option<(Instant, Option<BootstrapPace>)>,
+    to_node: Arc<AtomicU64>,
 ) -> Relayed {
     let (bootstrap_since, mut pace) = match bootstrap {
         Some((since, pace)) => (Some(since), pace),
@@ -156,7 +159,6 @@ async fn relay(
         .unwrap_or_default();
     let (mut dr, mut dw) = down.into_split();
     let (mut ur, mut uw) = upc.into_split();
-    let to_node = Arc::new(AtomicU64::new(0));
     // aborted on drop: a caller that cancels this future (e.g. a proxy failover) must not leave
     // the upstream->node copy running and writing the old peer's bytes into the node
     let mut h = AbortOnDrop({
@@ -1465,6 +1467,7 @@ mod tests {
                 Some(Duration::from_secs(60)),
                 Instant::now(),
                 Some(BootstrapPace::new(0)),
+                Arc::default(),
             ),
         )
         .await
@@ -1495,6 +1498,7 @@ mod tests {
                 Some(Duration::from_secs(60)),
                 Instant::now(),
                 Some(BootstrapPace::new(7_050_000_000)),
+                Arc::default(),
             ),
         )
         .await
@@ -1514,7 +1518,7 @@ mod tests {
             while matches!(node.read(&mut buf).await, Ok(n) if n > 0) {}
         });
         tokio::select! {
-            r = splice_bootstrap(node_gw, up_gw, Some(Duration::from_secs(60)), Instant::now(), Some(BootstrapPace::new(0))) => {
+            r = splice_bootstrap(node_gw, up_gw, Some(Duration::from_secs(60)), Instant::now(), Some(BootstrapPace::new(0)), Arc::default()) => {
                 panic!("relay ended: too_slow={} upstream_ended={}", r.too_slow, r.upstream_ended)
             }
             _ = tokio::time::sleep(BOOTSTRAP_RATE_WINDOW * 8) => {}
