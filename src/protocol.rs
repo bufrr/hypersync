@@ -6,15 +6,14 @@ use tokio::time::timeout;
 pub(crate) const GREET_FALSE: [u8; 8] = [0, 0, 0, 3, 0, 0, 0, 0]; // send_abci:false (live blocks; no rate-limited state)
 pub(crate) const GREET_TRUE: [u8; 8] = [0, 0, 0, 3, 0, 1, 0, 0]; // send_abci:true (full bootstrap stream)
 pub(crate) const MIN_PLAUSIBLE_MAINNET_ROUND: u32 = 1_000_000_000;
-// The whole mainnet bootstrap (abci_state + EVM KVs) as last measured: about 7 GB on 2026-12-19
-// (5.8 GB in 2026-10, 4.5 GB in mid-2026). MIN_COMPLETE_BOOTSTRAP_BYTES and
-// push::BOOTSTRAP_PACE_UNTIL are derived from it, so this is the one number to raise as the
-// bootstrap grows.
-pub(crate) const MAINNET_BOOTSTRAP_BYTES: usize = 7_000_000_000;
 // A capture that ends (timeout / EOF / rate collapse) at a frame boundary counts as complete only
-// past this size, 90% of the bootstrap. It has to track the real bootstrap: at the old 4.4GB a
-// stall inside the 2026-10 EVM-KV tail (~5.8GB total) was installed and replayed as complete.
-pub(crate) const MIN_COMPLETE_BOOTSTRAP_BYTES: usize = MAINNET_BOOTSTRAP_BYTES / 10 * 9;
+// past this size, and a state server or sibling whose relay ends short of it as having failed. It
+// has to track the real bootstrap: at the old 4.4GB a stall inside the 2026-10 EVM-KV tail (~5.8GB
+// total) was installed and replayed as complete. But it must stay BELOW the smallest complete
+// bootstrap, or a good server is treated as failed: the 2026-12 total is only known to be somewhere
+// in 5.9-7.1 GB (the "about 7 GB" of 2026-12-19 may include live blocks). Raise it only from a
+// measured total.
+pub(crate) const MIN_COMPLETE_BOOTSTRAP_BYTES: usize = 5_200_000_000;
 pub(crate) const MIN_COMPLETE_BOOTSTRAP_FRAMES: u64 = 4_000;
 // Largest frame accepted on a live (send_abci:false) 4001 stream. Live blocks average ~200KB
 // (2026-10); a bigger frame is a broken or hostile peer, and every queue that holds live frames is

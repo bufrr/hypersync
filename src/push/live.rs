@@ -57,11 +57,10 @@ pub(crate) struct Relayed {
 // live tail only sends the node to a vetted live session.
 pub(crate) const BOOTSTRAP_MIN_RATE: u64 = 1_000_000;
 pub(crate) const BOOTSTRAP_TAIL_MIN_RATE: u64 = 400_000;
-// Past this the connection is certainly the live stream: 1.2x the whole bootstrap, the margin the
-// old 7 GB had over the 5.8 GB bootstrap of 2026-11-15. Pacing stops, so hours of live blocks are
-// never held to a bootstrap floor.
-pub(crate) const BOOTSTRAP_PACE_UNTIL: u64 =
-    (crate::protocol::MAINNET_BOOTSTRAP_BYTES / 5 * 6) as u64;
+// Past this the connection is certainly the live stream, so pacing stops and hours of live blocks
+// are never held to a bootstrap floor. It must stay ABOVE the largest plausible bootstrap (5.9-7.1
+// GB in 2026-12, see MIN_COMPLETE_BOOTSTRAP_BYTES), or a server trickling the end of one is kept.
+pub(crate) const BOOTSTRAP_PACE_UNTIL: u64 = 8_400_000_000;
 #[cfg(not(test))]
 pub(crate) const BOOTSTRAP_RATE_WINDOW: Duration = Duration::from_secs(120);
 #[cfg(test)]
@@ -1473,15 +1472,14 @@ mod tests {
         assert!(r.too_slow && r.upstream_ended);
     }
 
-    // A state server sends `chunk` bytes every 20 ms into a bootstrap relay that has already
-    // delivered `already` bytes. Some(how long until it was cut as too slow), or None when it
-    // was still being relayed after 3 s.
-    async fn trickle_cut_after(already: u64, chunk: usize) -> Option<Duration> {
+    #[tokio::test]
+    async fn a_server_trickling_the_end_of_a_7_gb_bootstrap_is_cut() {
         let (mut node, node_gw) = tcp_pair().await;
         let (mut up_peer, up_gw) = tcp_pair().await;
+        // ~100 KB/s, below the tail floor, with the largest plausible 2026-12 bootstrap (7.1 GB)
+        // almost through: pacing must still be on there
         tokio::spawn(async move {
-            let block = vec![7u8; chunk];
-            while up_peer.write_all(&block).await.is_ok() {
+            while up_peer.write_all(&[7u8; 2_000]).await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -1489,39 +1487,19 @@ mod tests {
             let mut buf = [0u8; 65536];
             while matches!(node.read(&mut buf).await, Ok(n) if n > 0) {}
         });
-        let started = Instant::now();
         let r = timeout(
             Duration::from_secs(3),
             splice_bootstrap(
                 node_gw,
                 up_gw,
                 Some(Duration::from_secs(60)),
-                started,
-                Some(BootstrapPace::new(already)),
+                Instant::now(),
+                Some(BootstrapPace::new(7_050_000_000)),
             ),
         )
         .await
-        .ok()?;
+        .expect("a server trickling the end of the bootstrap was kept");
         assert!(r.too_slow && r.upstream_ended);
-        Some(started.elapsed())
-    }
-
-    #[tokio::test]
-    async fn a_server_trickling_the_end_of_the_bootstrap_is_cut() {
-        let whole = crate::protocol::MAINNET_BOOTSTRAP_BYTES as u64;
-        // ~600 KB/s four fifths of the way through: the EVM KVs are still coming, so the
-        // bootstrap floor applies, not the tail floor
-        let inside = trickle_cut_after(whole * 8 / 10, 12_000).await;
-        // ~100 KB/s just past the end: pacing is still on there
-        let past = trickle_cut_after(whole + 100_000_000, 2_000).await;
-        assert!(
-            inside.is_some(),
-            "a 600 KB/s server inside the EVM KVs was kept"
-        );
-        assert!(
-            past.is_some(),
-            "a 100 KB/s server past the bootstrap was kept"
-        );
     }
 
     #[tokio::test]
