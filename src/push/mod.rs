@@ -1,6 +1,6 @@
 // Upstream relaying for node connections: the round-gated live push session and the relay
-// primitives the gateway uses (live), the fixed-list failover proxy (proxy), and the testing-only
-// merge mode plus the plain relay (legacy).
+// primitives the gateway uses (live), the fixed-list failover proxy (proxy), and the plain
+// relay (legacy).
 
 mod hub;
 mod legacy;
@@ -14,7 +14,7 @@ use self::{legacy::*, live::*, proxy::*};
 #[cfg(test)]
 pub(crate) use self::hub::HubFrame;
 pub(crate) use self::hub::{run_hub, serve_subscriber, Fanout, HubConfig, Subscription};
-pub(crate) use self::legacy::{run_relay, serve};
+pub(crate) use self::legacy::run_relay;
 pub(crate) use self::live::{
     bootstrap_write_timeout, copy_node_to_upstream, node_queue_budget, push_exit_is_upstream_fault,
     queue_frame, serve_push, splice, splice_bootstrap, splice_with_idle, AbortOnDrop,

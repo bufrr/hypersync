@@ -1,13 +1,9 @@
-// HL push gateway — multi-upstream MERGE with round-based dedup (= "most complete" live stream).
+// hypersync: a P2P sync gateway for Hyperliquid nodes (see README.md).
 //
-// Each unique consensus round is forwarded to the local node exactly once, taken from whichever
-// upstream supplies it. A round missed by one peer is filled from another => gap-free / most complete.
-// Live block (decompressed) carries its round as the first [0xfc R][0xfc R-1][0xfc R-2] varint
-// triple in its header (protocol::block_round).
-// frame = [u32 BE L][1 type byte][L payload]; type=1 data; payload = lz4_flex(prepend_size).
-//
-// Upstreams may be "ip" (=> :4001) or "ip:port" (for local mock peers / custom ports).
-// Subcommand `mock <bind:port> <dir> <start> <end>` replays captured blocks[start..end] for testing.
+// Modes: `gateway` (nodes peer only with it; it relays their bootstrap, live blocks and 4002 RPC
+// through vetted upstream peers), `peerd` (peer discovery and probing, writes peers.json),
+// `proxy` / `relay` (fixed-upstream relays) and `fakenode` (a synthetic node for testing a gateway).
+// frame = [u32 BE L][1 type byte][L payload]; type=1 data; block payload = lz4_flex(prepend_size).
 
 mod blacklist;
 mod env_check;
@@ -22,12 +18,11 @@ mod util;
 mod whitelist;
 
 use std::env;
-use tokio::net::TcpListener;
 
 use crate::gateway::run_gateway;
 use crate::peerd::run_peerd;
-use crate::push::{run_proxy, run_relay, serve};
-use crate::testing::{run_bench, run_cache, run_fakenode, run_mock};
+use crate::push::{run_proxy, run_relay};
+use crate::testing::run_fakenode;
 use crate::util::split_csv;
 
 // glibc raises its mmap threshold (up to 32MB) each time a large mmapped chunk is freed, after
@@ -70,33 +65,13 @@ async fn main() {
     // Priority (Tier P) IPs are redacted to prio-N in every log line of every mode (a sentry IP
     // can also be given to proxy/relay as a plain upstream).
     priority::init_redaction(&priority::priority_peers_from_env());
-    // Upstream IP blacklist for the modes that dial out but never reload it (proxy/relay/cache and
-    // the merge mode); gateway and peerd read it from their own data dir on every refresh.
+    // Upstream IP blacklist for the modes that dial out but never reload it (proxy/relay);
+    // gateway and peerd read it from their own data dir on every refresh.
     if !matches!(args.get(1).map(String::as_str), Some("gateway" | "peerd")) {
         blacklist::reload(
             "main",
             std::path::Path::new(&env::var("HYPERSYNC_DATA").unwrap_or_else(|_| "./data".into())),
         );
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("bench") {
-        let dir = args.get(2).cloned().unwrap_or_else(|| ".".into());
-        let iters: usize = args
-            .get(3)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1_000_000);
-        run_bench(&dir, iters);
-        return;
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("mock") {
-        let bind = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:6001".into());
-        let dir = args.get(3).cloned().unwrap_or_else(|| ".".into());
-        let start: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let end: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(12);
-        run_mock(bind, dir, start, end).await;
-        return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("fakenode") {
         // testing-only: a synthetic downstream node that exercises a gateway's three node-facing
@@ -131,17 +106,6 @@ async fn main() {
         run_proxy(blacklist::filtered(upstreams), push).await;
         return;
     }
-    if args.get(1).map(|s| s.as_str()) == Some("cache") {
-        // testing/aux only: binds a single port, but a real node also needs 4002 (gossip RPC)
-        // to bootstrap — use `gateway --cache` for a full node-facing cache.
-        let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4001);
-        let upstream = args
-            .get(3)
-            .cloned()
-            .unwrap_or_else(|| "172.18.0.2:4001".into());
-        run_cache(port, upstream).await;
-        return;
-    }
     if args.get(1).map(|s| s.as_str()) == Some("peerd") {
         // peer discovery + probing daemon. Env config:
         // HYPERSYNC_DATA (data dir, default ./data), HL_STATS_DIR (optional, comma-separated:
@@ -174,51 +138,13 @@ async fn main() {
         run_gateway(g.peer_file, g.push, g.cache).await;
         return;
     }
-    // default `<port> <peers>` mode: multi-upstream live-block merge. Testing/aux only — `pump`
-    // drops all type-0 (control) frames, so a real HL node would never receive the peer greeting
-    // through it; it pairs with `mock` (which sends no greeting frame). Use `gateway` for nodes.
-    // Anything else must be a port (or nothing): an unknown subcommand or a typo would otherwise
-    // silently start this testing-only mode on :4001 against hard-coded upstreams.
-    let port: u16 = match args.get(1) {
-        None => {
-            eprintln!(
-                "usage: hypersync <gateway|peerd|proxy|relay|cache|mock|fakenode|bench> ... | hypersync <port> [peers]"
-            );
-            std::process::exit(2);
-        }
-        Some(a) => match a.parse() {
-            Ok(p) => p,
-            Err(_) => {
-                eprintln!(
-                    "unknown mode {a:?}; usage: hypersync <gateway|peerd|proxy|relay|cache|mock|fakenode|bench> ... | hypersync [port] [peers]"
-                );
-                std::process::exit(2);
-            }
-        },
-    };
-    let upstreams: Vec<String> = match args.get(2) {
-        Some(s) => split_csv(s),
-        None => vec!["74.63.207.101".into(), "64.140.170.202".into()],
-    };
-    let l = TcpListener::bind(("0.0.0.0", port)).await.expect("bind");
-    eprintln!("[gw] round-merge :{} | {} upstreams", port, upstreams.len());
-    loop {
-        let (down, addr) = match l.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("[gw] accept {e}");
-                continue;
-            }
-        };
-        let ups = upstreams.clone();
-        tokio::spawn(async move {
-            eprintln!("[gw] downstream {addr}");
-            if let Err(e) = serve(down, ups).await {
-                eprintln!("[gw] {addr}: {e}");
-            }
-            eprintln!("[gw] {addr} done");
-        });
+    // An unknown subcommand or a typo exits rather than starting anything.
+    const USAGE: &str = "usage: hypersync <gateway|peerd|proxy|relay|fakenode> ...";
+    match args.get(1) {
+        Some(a) => eprintln!("unknown mode {a:?}; {USAGE}"),
+        None => eprintln!("{USAGE}"),
     }
+    std::process::exit(2);
 }
 
 #[derive(Debug, PartialEq)]

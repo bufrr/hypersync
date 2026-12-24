@@ -854,6 +854,9 @@ pub(super) async fn serve_client_blocks(
     let mut req = hdr.to_vec();
     req.extend_from_slice(&payload);
     let range = client_block_range(&req);
+    if range.is_some() {
+        node.note_range_query();
+    }
 
     let prefetched = match range.and_then(|(s, e)| take_prefetch(&node, s, e)) {
         Some(p) => await_prefetch(p, &node).await,

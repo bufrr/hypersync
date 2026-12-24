@@ -57,10 +57,10 @@ pub(crate) struct Relayed {
 // live tail only sends the node to a vetted live session.
 pub(crate) const BOOTSTRAP_MIN_RATE: u64 = 1_000_000;
 pub(crate) const BOOTSTRAP_TAIL_MIN_RATE: u64 = 400_000;
-// Past this the connection is certainly the live stream (a whole bootstrap was ~5.8 GB on
-// 2026-11-15; raise it with MIN_COMPLETE_BOOTSTRAP_BYTES as the bootstrap grows): pacing stops, so
-// hours of live blocks are never held to a bootstrap floor.
-pub(crate) const BOOTSTRAP_PACE_UNTIL: u64 = 7_000_000_000;
+// Past this the connection is certainly the live stream, so pacing stops and hours of live blocks
+// are never held to a bootstrap floor. It must stay ABOVE the largest plausible bootstrap (5.9-7.1
+// GB in 2026-12, see MIN_COMPLETE_BOOTSTRAP_BYTES), or a server trickling the end of one is kept.
+pub(crate) const BOOTSTRAP_PACE_UNTIL: u64 = 8_400_000_000;
 #[cfg(not(test))]
 pub(crate) const BOOTSTRAP_RATE_WINDOW: Duration = Duration::from_secs(120);
 #[cfg(test)]
@@ -122,21 +122,23 @@ pub(crate) async fn splice_with_idle(
     upc: TcpStream,
     upstream_idle: Option<Duration>,
 ) -> Relayed {
-    relay(down, upc, upstream_idle, None).await
+    relay(down, upc, upstream_idle, None, Arc::default()).await
 }
 
 // splice_with_idle for a bootstrap connection whose writes to the node began at `since`: its
 // writes may stall for BOOTSTRAP_NODE_WRITE_TIMEOUT during its first BOOTSTRAP_SLOW_WINDOW, and
 // with a `pace` an upstream below its floor is cut (see both). No pace = the last-resort relay
-// that keeps a slow server (only the idle cut applies).
+// that keeps a slow server (only the idle cut applies). `to_node` counts the bytes sent to the node
+// as they go; the caller has already counted what it sent before the splice.
 pub(crate) async fn splice_bootstrap(
     down: TcpStream,
     upc: TcpStream,
     upstream_idle: Option<Duration>,
     since: Instant,
     pace: Option<BootstrapPace>,
+    to_node: Arc<AtomicU64>,
 ) -> Relayed {
-    relay(down, upc, upstream_idle, Some((since, pace))).await
+    relay(down, upc, upstream_idle, Some((since, pace)), to_node).await
 }
 
 async fn relay(
@@ -144,6 +146,7 @@ async fn relay(
     upc: TcpStream,
     upstream_idle: Option<Duration>,
     bootstrap: Option<(Instant, Option<BootstrapPace>)>,
+    to_node: Arc<AtomicU64>,
 ) -> Relayed {
     let (bootstrap_since, mut pace) = match bootstrap {
         Some((since, pace)) => (Some(since), pace),
@@ -156,7 +159,6 @@ async fn relay(
         .unwrap_or_default();
     let (mut dr, mut dw) = down.into_split();
     let (mut ur, mut uw) = upc.into_split();
-    let to_node = Arc::new(AtomicU64::new(0));
     // aborted on drop: a caller that cancels this future (e.g. a proxy failover) must not leave
     // the upstream->node copy running and writing the old peer's bytes into the node
     let mut h = AbortOnDrop({
@@ -1465,10 +1467,42 @@ mod tests {
                 Some(Duration::from_secs(60)),
                 Instant::now(),
                 Some(BootstrapPace::new(0)),
+                Arc::default(),
             ),
         )
         .await
         .expect("a trickling upstream was not cut");
+        assert!(r.too_slow && r.upstream_ended);
+    }
+
+    #[tokio::test]
+    async fn a_server_trickling_the_end_of_a_7_gb_bootstrap_is_cut() {
+        let (mut node, node_gw) = tcp_pair().await;
+        let (mut up_peer, up_gw) = tcp_pair().await;
+        // ~100 KB/s, below the tail floor, with the largest plausible 2026-12 bootstrap (7.1 GB)
+        // almost through: pacing must still be on there
+        tokio::spawn(async move {
+            while up_peer.write_all(&[7u8; 2_000]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65536];
+            while matches!(node.read(&mut buf).await, Ok(n) if n > 0) {}
+        });
+        let r = timeout(
+            Duration::from_secs(3),
+            splice_bootstrap(
+                node_gw,
+                up_gw,
+                Some(Duration::from_secs(60)),
+                Instant::now(),
+                Some(BootstrapPace::new(7_050_000_000)),
+                Arc::default(),
+            ),
+        )
+        .await
+        .expect("a server trickling the end of the bootstrap was kept");
         assert!(r.too_slow && r.upstream_ended);
     }
 
@@ -1484,7 +1518,7 @@ mod tests {
             while matches!(node.read(&mut buf).await, Ok(n) if n > 0) {}
         });
         tokio::select! {
-            r = splice_bootstrap(node_gw, up_gw, Some(Duration::from_secs(60)), Instant::now(), Some(BootstrapPace::new(0))) => {
+            r = splice_bootstrap(node_gw, up_gw, Some(Duration::from_secs(60)), Instant::now(), Some(BootstrapPace::new(0)), Arc::default()) => {
                 panic!("relay ended: too_slow={} upstream_ended={}", r.too_slow, r.upstream_ended)
             }
             _ = tokio::time::sleep(BOOTSTRAP_RATE_WINDOW * 8) => {}

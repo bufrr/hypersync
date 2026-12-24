@@ -1,9 +1,10 @@
+use crate::priority::gwlog;
 use crate::protocol::unix_secs;
 use crate::util::lock;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 #[allow(unused_imports)]
 use super::*;
@@ -77,6 +78,17 @@ pub(super) struct NodeState {
     // the sibling this node last bootstrapped from and when that relay ended: if the node asks
     // for a bootstrap again soon after, that bootstrap didn't take (see transparent_bootstrap)
     pub(super) last_sibling_bootstrap: Mutex<Option<(String, Instant)>>,
+    // the bootstrap relay running to this node, until its size was logged (see note_range_query)
+    pub(super) bootstrap_relay: Mutex<Option<BootstrapRelay>>,
+}
+
+pub(super) struct BootstrapRelay {
+    // when the node sent its greeting
+    pub(super) greeted: Instant,
+    // size of the abci_state frame, header included
+    pub(super) state_frame: u64,
+    // bytes sent to the node so far; gone once the relay has ended
+    pub(super) to_node: Weak<AtomicU64>,
 }
 
 impl NodeState {
@@ -97,6 +109,7 @@ impl NodeState {
             last_client_blocks: Mutex::new(None),
             prefetch: Mutex::new(None),
             last_sibling_bootstrap: Mutex::new(None),
+            bootstrap_relay: Mutex::new(None),
         }
     }
 
@@ -173,6 +186,29 @@ impl NodeState {
         let mut active = lock(&self.active);
         unpin_blacklisted(&mut active);
         active.is_some() && !self.lazy_active.load(Ordering::Acquire)
+    }
+
+    // The node asked for a client-block range. A bootstrapping node does that once its abci_state
+    // and EVM KVs are loaded (docs/hl-p2p-protocol.md §7a), so the first one marks the size of the
+    // bootstrap: logged once and returned. Nothing on the wire marks that point, and the relay goes
+    // on to carry live blocks, so its final total says little about the bootstrap.
+    pub(super) fn note_range_query(&self) -> Option<u64> {
+        let mut relay = lock(&self.bootstrap_relay);
+        let r = relay.as_ref()?;
+        let sent = r.to_node.upgrade()?.load(Ordering::Relaxed);
+        // still taking the state: a query left over from before the bootstrap
+        if sent < r.state_frame {
+            return None;
+        }
+        gwlog!(
+            "[gw] [{}] bootstrap loaded: first catch-up request after {} MB (abci_state {} MB), {}s after the greeting",
+            self.ip,
+            sent / 1_000_000,
+            r.state_frame / 1_000_000,
+            r.greeted.elapsed().as_secs()
+        );
+        *relay = None;
+        Some(sent)
     }
 
     // A client-block batch was forwarded; `behind` = rounds between the gateway's freshest live
@@ -437,6 +473,30 @@ mod tests {
     // the stuck loop's request width (live: 19-37 rounds, median 27)
     const LOOP_WIDTH: u32 = 27;
     use crate::priority::BootstrapPolicy;
+
+    #[test]
+    fn a_range_query_reads_the_bootstrap_size_once_and_only_past_the_state() {
+        let node = NodeState::new([172, 28, 0, 201].into(), 0);
+        assert_eq!(node.note_range_query(), None, "no bootstrap");
+        let sent = Arc::new(AtomicU64::new(999));
+        let start = |sent: &Arc<AtomicU64>| {
+            *lock(&node.bootstrap_relay) = Some(BootstrapRelay {
+                greeted: Instant::now(),
+                state_frame: 1_000,
+                to_node: Arc::downgrade(sent),
+            });
+        };
+        start(&sent);
+        assert_eq!(node.note_range_query(), None, "still taking the state");
+        sent.store(5_000, Ordering::Relaxed);
+        assert_eq!(node.note_range_query(), Some(5_000));
+        sent.store(9_000, Ordering::Relaxed);
+        assert_eq!(node.note_range_query(), None, "read once per bootstrap");
+        // a relay that ended (cut short, say) is no size: the node may be back on its own state
+        start(&sent);
+        drop(sent);
+        assert_eq!(node.note_range_query(), None, "the relay is over");
+    }
 
     #[test]
     fn blacklisted_ips_leave_the_pool_and_the_pins() {
